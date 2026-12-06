@@ -243,6 +243,37 @@ bool spawnApplyScript(const std::string& script, const std::string& pid,
 }
 
 bool writeApplyScript(const std::string& path) {
+    // Companion PS1: recreate Tezeusz Start Menu shortcut and retarget old Seerr links.
+    const fs::path ps1 = fs::path(path).replace_extension(".ps1");
+    const char* psBody =
+        "param([Parameter(Mandatory=$true)][string]$Dest)\n"
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$exe = Join-Path $Dest 'tezeusz.exe'\n"
+        "if (-not (Test-Path -LiteralPath $exe)) { exit 0 }\n"
+        "$sm = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'\n"
+        "$ts = Join-Path $sm 'Tezeusz'\n"
+        "New-Item -ItemType Directory -Force -Path $ts | Out-Null\n"
+        "$w = New-Object -ComObject WScript.Shell\n"
+        "$l = $w.CreateShortcut((Join-Path $ts 'Tezeusz.lnk'))\n"
+        "$l.TargetPath = $exe\n"
+        "$l.WorkingDirectory = $Dest\n"
+        "$l.IconLocation = ($exe + ',0')\n"
+        "$l.Save()\n"
+        "$old = Join-Path $sm 'Seerr'\n"
+        "if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }\n"
+        "Get-ChildItem $sm -Recurse -Filter '*.lnk' | ForEach-Object {\n"
+        "  try {\n"
+        "    $s = $w.CreateShortcut($_.FullName)\n"
+        "    if ($s.TargetPath -match '(?i)[\\\\/]seerr\\.exe$') {\n"
+        "      $s.TargetPath = $exe\n"
+        "      $s.WorkingDirectory = $Dest\n"
+        "      $s.IconLocation = ($exe + ',0')\n"
+        "      $s.Save()\n"
+        "    }\n"
+        "  } catch {}\n"
+        "}\n";
+    util::writeFile(ps1.string(), psBody);
+
     // NOTE: never write "%DEST%\" - the trailing \" eats the closing quote on Windows.
     const char* body =
         "@echo off\r\n"
@@ -251,6 +282,7 @@ bool writeApplyScript(const std::string& path) {
         "set \"STAGE=%~2\"\r\n"
         "set \"DEST=%~3\"\r\n"
         "set \"LOG=%TEMP%\\tezeusz-update-apply.log\"\r\n"
+        "set \"PS1=%~dpn0.ps1\"\r\n"
         "echo apply start %DATE% %TIME% PID=%PID% > \"%LOG%\"\r\n"
         "echo STAGE=%STAGE%>> \"%LOG%\"\r\n"
         "echo DEST=%DEST%>> \"%LOG%\"\r\n"
@@ -274,9 +306,17 @@ bool writeApplyScript(const std::string& path) {
         "  echo missing tezeusz.exe after copy>> \"%LOG%\"\r\n"
         "  exit /b 1\r\n"
         ")\r\n"
+        "REM Drop legacy Seerr binary - old exe + new MinGW/UCRT DLLs = Entry Point Not Found.\r\n"
+        "if exist \"%DEST%\\seerr.exe\" del /f /q \"%DEST%\\seerr.exe\" >> \"%LOG%\" 2>&1\r\n"
+        "if exist \"%DEST%\\seerr.ico\" del /f /q \"%DEST%\\seerr.ico\" >> \"%LOG%\" 2>&1\r\n"
+        "if exist \"%DEST%\\.seerr-update-version\" del /f /q \"%DEST%\\.seerr-update-version\" >> \"%LOG%\" 2>&1\r\n"
+        "if exist \"%PS1%\" (\r\n"
+        "  powershell -NoProfile -ExecutionPolicy Bypass -File \"%PS1%\" -Dest \"%DEST%\" >> \"%LOG%\" 2>&1\r\n"
+        ")\r\n"
         "rmdir /S /Q \"%STAGE%\" 2>nul\r\n"
         "echo ok, restarting>> \"%LOG%\"\r\n"
         "start \"\" /D \"%DEST%\" \"%DEST%\\tezeusz.exe\"\r\n"
+        "del \"%PS1%\" 2>nul\r\n"
         "del \"%~f0\" 2>nul\r\n"
         "exit /b 0\r\n";
     return util::writeFile(path, body);

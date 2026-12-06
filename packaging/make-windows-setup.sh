@@ -125,6 +125,17 @@ Section "Tezeusz" SecApp
   ; Full portable tree (exe + MinGW DLLs + libvlc + assets)
   File /r "${PORTABLE_ESC}\\*.*"
 
+  ; Clean leftover Seerr install/shortcuts from the rename (old exe + new DLLs crash).
+  IfFileExists "\$LOCALAPPDATA\\Programs\\Seerr\\seerr.exe" 0 +2
+    Delete "\$LOCALAPPDATA\\Programs\\Seerr\\seerr.exe"
+  IfFileExists "\$LOCALAPPDATA\\Programs\\Seerr\\seerr.ico" 0 +2
+    Delete "\$LOCALAPPDATA\\Programs\\Seerr\\seerr.ico"
+  IfFileExists "\$LOCALAPPDATA\\Programs\\Seerr\\.seerr-update-version" 0 +2
+    Delete "\$LOCALAPPDATA\\Programs\\Seerr\\.seerr-update-version"
+  RMDir /r "\$SMPROGRAMS\\Seerr"
+  DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Seerr"
+  DeleteRegKey HKCU "Software\\Seerr"
+
   ; Start Menu - icon from embedded exe resource (and tezeusz.ico beside it)
   CreateDirectory "\$SMPROGRAMS\\Tezeusz"
   CreateShortCut "\$SMPROGRAMS\\Tezeusz\\Tezeusz.lnk" "\$INSTDIR\\tezeusz.exe" "" "\$INSTDIR\\tezeusz.exe" 0

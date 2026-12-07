@@ -155,11 +155,13 @@ std::string requestWithRelease(MediaType type, int tmdbId, const std::string& ti
                                const std::vector<int>& episodes = {});
 
 // Blocking indexer search (call from a worker thread, not the UI thread).
+// customQuery: when set, search indexers with that string instead of the auto title/year query.
 std::vector<ReleaseHit> searchReleasesInteractive(
     MediaType type, int tmdbId, const std::string& title, const std::string& year,
     const std::string& imdbId, const std::vector<int>& seasons,
     const std::string& originalTitle, const std::string& preferredQuality,
-    const std::vector<int>& episodes = {});
+    const std::vector<int>& episodes = {},
+    const std::string& customQuery = {});
 
 std::vector<MediaRequest> listRequests();
 bool cancelRequest(const std::string& id);

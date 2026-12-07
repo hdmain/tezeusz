@@ -456,6 +456,8 @@ void seedEnglish() {
     g_en["req.interactive"] = "Interactive Search - release list, you pick.";
     g_en["req.interactive_title"] = "Interactive Search";
     g_en["req.interactive_btn"] = "Interactive";
+    g_en["req.search_hint"] = "Search releases… e.g. Title 2024 1080p REMUX";
+    g_en["req.search_btn"] = "Search";
     g_en["req.auto"] = "Automatic";
     g_en["req.download"] = "Download";
     g_en["req.releases_count"] = "releases";

@@ -347,6 +347,8 @@
   "req.interactive": "Interactive Search - lista wydań, Ty wybierasz.",
   "req.interactive_title": "Interactive Search",
   "req.interactive_btn": "Interactive",
+  "req.search_hint": "Szukaj wydań… np. Tytuł 2024 1080p REMUX",
+  "req.search_btn": "Szukaj",
   "req.auto": "Automatycznie",
   "req.download": "Pobierz",
   "req.releases_count": "wydań",

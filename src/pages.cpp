@@ -2917,6 +2917,8 @@ struct RequestDlg {
     bool searchDone = false;
     std::string searchErr;
     int selected = -1;
+    char queryBuf[256] = {};
+    bool focusQuery = false;
 
     std::vector<int> seasonsVec() const {
         std::vector<int> v(selectedSeasons.begin(), selectedSeasons.end());
@@ -3000,6 +3002,23 @@ void pollEpisodeFetch(RequestDlg& d) {
     d.episodesLoading = false;
 }
 
+std::string defaultInteractiveQuery(const RequestDlg& d) {
+    const std::string& base = !d.originalTitle.empty() ? d.originalTitle : d.title;
+    std::string q = base;
+    if (!d.year.empty()) q += " " + d.year;
+    auto seasons = d.seasonsVec();
+    auto episodes = d.episodesVec();
+    if (d.type == MediaType::TV && seasons.size() == 1) {
+        char b[32];
+        if (episodes.size() == 1)
+            std::snprintf(b, sizeof(b), " S%02dE%02d", seasons[0], episodes[0]);
+        else
+            std::snprintf(b, sizeof(b), " S%02d", seasons[0]);
+        q += b;
+    }
+    return q;
+}
+
 void startInteractiveSearch(RequestDlg& d) {
     if (d.searching && d.searchReq.valid() && !d.searchReq.ready())
         return;
@@ -3015,10 +3034,14 @@ void startInteractiveSearch(RequestDlg& d) {
     std::vector<int> seasons = d.seasonsVec();
     std::vector<int> episodes = d.episodesVec();
     std::string prefQ = q;
+    std::string custom = d.queryBuf;
+    while (!custom.empty() && std::isspace((unsigned char)custom.front())) custom.erase(custom.begin());
+    while (!custom.empty() && std::isspace((unsigned char)custom.back())) custom.pop_back();
+    // Empty box → auto strategy; non-empty → free-text query as typed.
     d.searchReq.fut = std::async(std::launch::async,
-        [type, id, title, year, imdb, seasons, orig, prefQ, episodes]() {
+        [type, id, title, year, imdb, seasons, orig, prefQ, episodes, custom]() {
             return stack::searchReleasesInteractive(
-                type, id, title, year, imdb, seasons, orig, prefQ, episodes);
+                type, id, title, year, imdb, seasons, orig, prefQ, episodes, custom);
         });
 }
 
@@ -3313,6 +3336,9 @@ void renderRequestQualityDialog() {
         ImGui::BeginDisabled(!ok);
         if (ImGui::Button(i18n::tr("req.interactive_btn"), ImVec2(btnW, 38))) {
             ImGui::CloseCurrentPopup();
+            std::string dq = defaultInteractiveQuery(d);
+            std::snprintf(d.queryBuf, sizeof(d.queryBuf), "%s", dq.c_str());
+            d.focusQuery = true;
             d.pendingOpenInteractive = true;
             startInteractiveSearch(d);
         }
@@ -3346,7 +3372,7 @@ void renderRequestQualityDialog() {
     ImGui::PushStyleColor(ImGuiCol_TableRowBg, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(1, 1, 1, 0.02f));
 
-    if (w::beginQuestionModal("##req_interactive", 780.f, 540.f)) {
+    if (w::beginQuestionModal("##req_interactive", 780.f, 560.f)) {
         ImGui::PushFont(G.sb22 ? G.sb22 : ImGui::GetFont());
         ImGui::TextUnformatted(i18n::tr("req.interactive_title"));
         ImGui::PopFont();
@@ -3366,6 +3392,23 @@ void renderRequestQualityDialog() {
         }
 
         ImGui::Separator();
+
+        // Free-text search across enabled torrent providers.
+        float searchBtnW = 110.f;
+        float gapQ = 8.f;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - searchBtnW - gapQ);
+        if (d.focusQuery) {
+            ImGui::SetKeyboardFocusHere();
+            d.focusQuery = false;
+        }
+        bool enterSearch = ImGui::InputTextWithHint(
+            "##is_query", i18n::tr("req.search_hint"), d.queryBuf, sizeof(d.queryBuf),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine(0, gapQ);
+        ImGui::BeginDisabled(d.searching);
+        if (ImGui::Button(i18n::tr("req.search_btn"), ImVec2(searchBtnW, 0)) || enterSearch)
+            startInteractiveSearch(d);
+        ImGui::EndDisabled();
 
         float footerH = 52.0f;
         float listH = ImGui::GetContentRegionAvail().y - footerH - 4.0f;

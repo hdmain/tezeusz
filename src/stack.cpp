@@ -1588,11 +1588,70 @@ static std::string qualityLabelOf(const std::string& title) {
     return "-";
 }
 
+// Free-text indexer search for interactive query box (skips auto title/year strategy).
+std::vector<Release> searchReleasesFreeQuery(const MediaRequest& base, const std::string& query) {
+    auto& cfg = StackConfig::get();
+    std::string q = query;
+    while (!q.empty() && std::isspace((unsigned char)q.front())) q.erase(q.begin());
+    while (!q.empty() && std::isspace((unsigned char)q.back())) q.pop_back();
+    if (q.empty()) return {};
+
+    std::vector<Release> all;
+    std::vector<std::future<std::vector<Release>>> futs;
+    futs.reserve(10);
+    if (cfg.providerApibay)
+        futs.push_back(std::async(std::launch::async, searchApibay, q));
+    if (cfg.providerYts && base.mediaType != MediaType::TV)
+        futs.push_back(std::async(std::launch::async, searchYts, q));
+    if (cfg.providerNyaa)
+        futs.push_back(std::async(std::launch::async, searchNyaa, q));
+    if (cfg.providerSolid)
+        futs.push_back(std::async(std::launch::async, searchSolid, q));
+    if (cfg.providerTorrentsCsv)
+        futs.push_back(std::async(std::launch::async, searchTorrentsCsv, q));
+    if (cfg.providerKnaben)
+        futs.push_back(std::async(std::launch::async, searchKnaben, q));
+    if (cfg.providerAnimeTosho)
+        futs.push_back(std::async(std::launch::async, searchAnimeTosho, q));
+
+    // Also query IMDb-oriented providers when we know the id (typed tt… or from the title).
+    std::string imdb = imdbWithTt(q);
+    if (imdb.empty()) imdb = imdbWithTt(base.imdbId);
+    if (!imdb.empty()) {
+        if (cfg.providerApibay)
+            futs.push_back(std::async(std::launch::async, searchApibay, imdb));
+        if (cfg.providerEztv && base.mediaType == MediaType::TV)
+            futs.push_back(std::async(std::launch::async, searchEztv, imdb));
+        if (cfg.providerTorrentio) {
+            MediaRequest tip = base;
+            tip.imdbId = imdb;
+            futs.push_back(std::async(std::launch::async, [tip] { return searchTorrentio(tip); }));
+        }
+    }
+
+    for (auto& f : futs) {
+        try { mergeReleases(all, f.get()); } catch (...) {}
+    }
+
+    std::string qpref = base.preferredQuality.empty() ? cfg.preferredQuality : base.preferredQuality;
+    std::vector<Release> filtered;
+    for (auto& r : all) {
+        if (!titleMatches(r.title, q) && r.seeders < 10) continue;
+        if (r.seeders > 0 && r.seeders < cfg.minSeeders) continue;
+        r.score = qualityScore(r.title, qpref) + std::min(r.seeders, 200);
+        if (r.size > 0 && r.size < 40ll * 1024 * 1024) r.score -= 80;
+        filtered.push_back(std::move(r));
+    }
+    std::sort(filtered.begin(), filtered.end(), [](auto& a, auto& b) { return a.score > b.score; });
+    return filtered;
+}
+
 std::vector<ReleaseHit> searchReleasesInteractive(
     MediaType type, int tmdbId, const std::string& title, const std::string& year,
     const std::string& imdbId, const std::vector<int>& seasons,
     const std::string& originalTitle, const std::string& preferredQuality,
-    const std::vector<int>& episodes) {
+    const std::vector<int>& episodes,
+    const std::string& customQuery) {
     MediaRequest snap;
     snap.mediaType = type;
     snap.tmdbId = tmdbId;
@@ -1605,7 +1664,8 @@ std::vector<ReleaseHit> searchReleasesInteractive(
     snap.preferredQuality = preferredQuality.empty()
         ? StackConfig::get().preferredQuality : preferredQuality;
     enrichFromTmdb(snap);
-    auto raw = searchReleases(snap);
+    auto raw = customQuery.empty() ? searchReleases(snap)
+                                   : searchReleasesFreeQuery(snap, customQuery);
     std::vector<ReleaseHit> out;
     out.reserve(raw.size());
     for (auto& r : raw) {

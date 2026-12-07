@@ -325,6 +325,21 @@ void seedEnglish() {
     g_en["settings.min_seeders"] = "Minimum seeders";
     g_en["settings.default_quality"] = "Default quality";
     g_en["settings.quality_any"] = "Any";
+    g_en["settings.providers"] = "Torrent providers";
+    g_en["settings.providers_hint"] =
+        "Where Tezeusz looks for releases. All of these are public - no API keys and no login. "
+        "Turn sources off to search fewer sites (faster) or on for better coverage.";
+    g_en["settings.provider_apibay"] = "The Pirate Bay (apibay)";
+    g_en["settings.provider_yts"] = "YTS (movies)";
+    g_en["settings.provider_nyaa"] = "Nyaa (anime)";
+    g_en["settings.provider_eztv"] = "EZTV (TV / IMDb)";
+    g_en["settings.provider_solid"] = "SolidTorrents";
+    g_en["settings.provider_torrentscsv"] = "Torrents-CSV";
+    g_en["settings.provider_torrentio"] = "Torrentio (needs IMDb id)";
+    g_en["settings.provider_knaben"] = "Knaben (meta-search)";
+    g_en["settings.provider_animetosho"] = "AnimeTosho";
+    g_en["req.col_source"] = "Source";
+    g_en["req.col_seeders"] = "Seeders";
     g_en["settings.subs"] = "Subtitles";
     g_en["settings.subs_hint1"] =
         "Works without a key via TheSubDB (EN) and NapiProjekt (PL) using the video hash.";

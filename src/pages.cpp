@@ -2471,16 +2471,45 @@ void renderSettings() {
         ImGui::TextWrapped("%s", i18n::tr("settings.auto_start_hint"));
         ImGui::PopStyleColor();
         fieldLabel(i18n::tr("settings.min_seeders"));
-        ImGui::SliderInt("##seeders", &cfg.minSeeders, 0, 50);
+        if (ImGui::SliderInt("##seeders", &cfg.minSeeders, 0, 50))
+            cfg.save();
         fieldLabel(i18n::tr("settings.default_quality"));
     {
         const char* quals[] = { "any", "720p", "1080p", "2160p" };
             const char* labels[] = { i18n::tr("settings.quality_any"), "720p", "1080p", "2160p (4K)" };
         int qi = 2;
         for (int i = 0; i < 4; i++) if (cfg.preferredQuality == quals[i]) qi = i;
-        if (ImGui::Combo("##defq", &qi, labels, 4))
+        if (ImGui::Combo("##defq", &qi, labels, 4)) {
             cfg.preferredQuality = quals[qi];
+            cfg.save();
+        }
     }
+        ImGui::Dummy(ImVec2(1, 10));
+        fieldLabel(i18n::tr("settings.providers"));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(ATTR));
+        ImGui::TextWrapped("%s", i18n::tr("settings.providers_hint"));
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(1, 4));
+        auto providerToggle = [&](const char* label, bool* flag) {
+            if (ImGui::Checkbox(label, flag)) {
+                // Keep at least one indexer on.
+                if (!cfg.providerApibay && !cfg.providerYts && !cfg.providerNyaa &&
+                    !cfg.providerEztv && !cfg.providerSolid && !cfg.providerTorrentsCsv &&
+                    !cfg.providerTorrentio && !cfg.providerKnaben && !cfg.providerAnimeTosho) {
+                    *flag = true;
+                }
+                cfg.save();
+            }
+        };
+        providerToggle(i18n::tr("settings.provider_apibay"), &cfg.providerApibay);
+        providerToggle(i18n::tr("settings.provider_yts"), &cfg.providerYts);
+        providerToggle(i18n::tr("settings.provider_nyaa"), &cfg.providerNyaa);
+        providerToggle(i18n::tr("settings.provider_eztv"), &cfg.providerEztv);
+        providerToggle(i18n::tr("settings.provider_solid"), &cfg.providerSolid);
+        providerToggle(i18n::tr("settings.provider_torrentscsv"), &cfg.providerTorrentsCsv);
+        providerToggle(i18n::tr("settings.provider_torrentio"), &cfg.providerTorrentio);
+        providerToggle(i18n::tr("settings.provider_knaben"), &cfg.providerKnaben);
+        providerToggle(i18n::tr("settings.provider_animetosho"), &cfg.providerAnimeTosho);
     } else if (tab == TabSubs) {
         sectionTitle(i18n::tr("settings.tab_subs"), i18n::tr("settings.subs_hint1"));
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(ATTR));
@@ -3359,10 +3388,10 @@ void renderRequestQualityDialog() {
                                      ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable |
                                      ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn(i18n::tr("req.col_title"), ImGuiTableColumnFlags_WidthStretch, 3.5f);
+            ImGui::TableSetupColumn(i18n::tr("req.col_source"), ImGuiTableColumnFlags_WidthFixed, 90.f);
             ImGui::TableSetupColumn(i18n::tr("req.col_quality"), ImGuiTableColumnFlags_WidthFixed, 70.f);
             ImGui::TableSetupColumn(i18n::tr("req.col_size"), ImGuiTableColumnFlags_WidthFixed, 80.f);
-            ImGui::TableSetupColumn("Seeders", ImGuiTableColumnFlags_WidthFixed, 70.f);
-            ImGui::TableSetupColumn("Score", ImGuiTableColumnFlags_WidthFixed, 55.f);
+            ImGui::TableSetupColumn(i18n::tr("req.col_seeders"), ImGuiTableColumnFlags_WidthFixed, 70.f);
             ImGui::TableHeadersRow();
 
             for (int i = 0; i < (int)d.hits.size(); i++) {
@@ -3383,13 +3412,13 @@ void renderRequestQualityDialog() {
                 }
                 ImGui::PopID();
                 ImGui::TableNextColumn();
+                ImGui::TextUnformatted(h.indexer.empty() ? "-" : h.indexer.c_str());
+                ImGui::TableNextColumn();
                 ImGui::TextUnformatted(h.quality.c_str());
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(library::formatSize(h.sizeBytes).c_str());
                 ImGui::TableNextColumn();
                 ImGui::Text("%d", h.seeders);
-                ImGui::TableNextColumn();
-                ImGui::Text("%d", h.score);
             }
             ImGui::EndTable();
         }

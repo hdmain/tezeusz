@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <future>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -215,7 +216,7 @@ std::vector<Release> searchApibay(const std::string& query) {
             Release rel;
             rel.title = name;
             rel.magnet = makeMagnet(hash, name);
-            rel.indexer = "builtin";
+            rel.indexer = "apibay";
             rel.seeders = 0;
             try { rel.seeders = std::stoi(j.value("seeders", "0")); } catch (...) {}
             try { rel.size = std::stoll(j.value("size", "0")); } catch (...) {}
@@ -365,6 +366,273 @@ void mergeReleases(std::vector<Release>& into, std::vector<Release> add) {
     }
 }
 
+std::string normalizeInfoHash(std::string hash) {
+    for (auto& c : hash) c = (char)std::tolower((unsigned char)c);
+    // strip non-hex
+    std::string out;
+    out.reserve(hash.size());
+    for (char c : hash) {
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) out += c;
+    }
+    if (out.size() == 40) return out;
+    return {};
+}
+
+std::string imdbDigits(const std::string& id) {
+    std::string out;
+    for (char c : id) if (c >= '0' && c <= '9') out += c;
+    return out;
+}
+
+std::string imdbWithTt(const std::string& id) {
+    std::string d = imdbDigits(id);
+    if (d.empty()) return {};
+    return "tt" + d;
+}
+
+// SolidTorrents - public JSON, no key.
+std::vector<Release> searchSolid(const std::string& query) {
+    std::vector<Release> out;
+    auto r = http::get("https://solidtorrents.to/api/v1/search?sort=seeders&limit=40&q=" +
+                           util::urlEncode(query),
+                       "application/json");
+    if (!r.ok()) return out;
+    try {
+        auto j = json::parse(r.body);
+        if (!j.contains("results") || !j["results"].is_array()) return out;
+        for (auto& it : j["results"]) {
+            if (!it.is_object()) continue;
+            std::string hash = normalizeInfoHash(it.value("infohash", ""));
+            std::string title = it.value("title", "");
+            if (hash.empty() || title.empty()) continue;
+            Release rel;
+            rel.title = title;
+            rel.magnet = makeMagnet(hash, title);
+            rel.indexer = "solid";
+            rel.seeders = it.value("seeders", 0);
+            try { rel.size = it.value("size", 0LL); } catch (...) {}
+            out.push_back(std::move(rel));
+        }
+    } catch (...) {}
+    return out;
+}
+
+// torrents-csv.com - public dump search, no key.
+std::vector<Release> searchTorrentsCsv(const std::string& query) {
+    std::vector<Release> out;
+    auto r = http::get("https://torrents-csv.com/service/search?size=40&q=" + util::urlEncode(query),
+                       "application/json");
+    if (!r.ok()) return out;
+    try {
+        auto j = json::parse(r.body);
+        auto& arr = j.contains("torrents") ? j["torrents"] : j;
+        if (!arr.is_array()) return out;
+        for (auto& it : arr) {
+            if (!it.is_object()) continue;
+            std::string hash = normalizeInfoHash(it.value("infohash", ""));
+            std::string title = it.value("name", "");
+            if (hash.empty() || title.empty()) continue;
+            Release rel;
+            rel.title = title;
+            rel.magnet = makeMagnet(hash, title);
+            rel.indexer = "torrentscsv";
+            rel.seeders = it.value("seeders", 0);
+            try { rel.size = it.value("size_bytes", 0LL); } catch (...) {}
+            out.push_back(std::move(rel));
+        }
+    } catch (...) {}
+    return out;
+}
+
+// Knaben meta-search (aggregates TPB / 1337x / Nyaa / …) - public GET, no key.
+std::vector<Release> searchKnaben(const std::string& query) {
+    std::vector<Release> out;
+    auto r = http::get("https://api.knaben.org/v2/search?o=seeders&d=desc&s=50&q=" +
+                           util::urlEncode(query),
+                       "application/json");
+    if (!r.ok()) return out;
+    try {
+        auto j = json::parse(r.body);
+        if (!j.contains("hits") || !j["hits"].is_array()) return out;
+        for (auto& it : j["hits"]) {
+            if (!it.is_object()) continue;
+            std::string title = it.value("title", "");
+            if (title.empty()) continue;
+            std::string magnet = it.value("magnetUrl", "");
+            std::string hash = normalizeInfoHash(it.value("hash", ""));
+            if (magnet.empty() && !hash.empty()) magnet = makeMagnet(hash, title);
+            if (magnet.empty()) continue;
+            Release rel;
+            rel.title = title;
+            rel.magnet = magnet;
+            rel.indexer = "knaben";
+            rel.seeders = it.value("seeders", 0);
+            try { rel.size = it.value("bytes", 0LL); } catch (...) {}
+            out.push_back(std::move(rel));
+        }
+    } catch (...) {}
+    return out;
+}
+
+// EZTV - TV-focused public API (IMDb id without "tt").
+std::vector<Release> searchEztv(const std::string& imdbId) {
+    std::vector<Release> out;
+    std::string digits = imdbDigits(imdbId);
+    if (digits.empty()) return out;
+    static const char* hosts[] = {"eztv.re", "eztv.wf", "eztv.tf", "eztv.yt"};
+    for (auto* host : hosts) {
+        auto r = http::get(std::string("https://") + host +
+                               "/api/get-torrents?limit=40&imdb_id=" + digits,
+                           "application/json");
+        if (!r.ok()) continue;
+        try {
+            auto j = json::parse(r.body);
+            if (!j.contains("torrents") || !j["torrents"].is_array()) continue;
+            for (auto& it : j["torrents"]) {
+                if (!it.is_object()) continue;
+                std::string title = it.value("title", "");
+                std::string magnet = it.value("magnet_url", "");
+                std::string hash = normalizeInfoHash(it.value("hash", ""));
+                if (title.empty()) continue;
+                if (magnet.empty() && !hash.empty()) magnet = makeMagnet(hash, title);
+                if (magnet.empty()) continue;
+                Release rel;
+                rel.title = title;
+                rel.magnet = magnet;
+                rel.indexer = "eztv";
+                rel.seeders = it.value("seeds", 0);
+                try {
+                    if (it["size_bytes"].is_string())
+                        rel.size = std::stoll(it["size_bytes"].get<std::string>());
+                    else
+                        rel.size = it.value("size_bytes", 0LL);
+                } catch (...) {}
+                out.push_back(std::move(rel));
+            }
+            if (!out.empty()) break;
+        } catch (...) {}
+    }
+    return out;
+}
+
+int parseTorrentioSeeders(const std::string& title) {
+    // title often contains "👤 176"
+    auto pos = title.find("👤");
+    if (pos == std::string::npos) pos = title.find("Seeders");
+    if (pos == std::string::npos) return 0;
+    size_t i = pos;
+    while (i < title.size() && (unsigned char)title[i] > 127) ++i; // skip emoji bytes
+    while (i < title.size() && !std::isdigit((unsigned char)title[i])) ++i;
+    if (i >= title.size()) return 0;
+    return std::atoi(title.c_str() + i);
+}
+
+long long parseTorrentioSize(const std::string& title) {
+    // "💾 6.91 GB"
+    auto pos = title.find("💾");
+    if (pos == std::string::npos) return 0;
+    size_t i = pos;
+    while (i < title.size() && (unsigned char)title[i] > 127) ++i;
+    while (i < title.size() && std::isspace((unsigned char)title[i])) ++i;
+    return parseHumanSize(title.substr(i));
+}
+
+// Torrentio (Stremio) - public streams by IMDb id, no key.
+std::vector<Release> searchTorrentio(const MediaRequest& req) {
+    std::vector<Release> out;
+    std::string tt = imdbWithTt(req.imdbId);
+    if (tt.empty()) return out;
+    std::string url;
+    if (req.mediaType == MediaType::TV) {
+        int s = !req.seasons.empty() ? req.seasons[0] : 1;
+        int e = !req.episodes.empty() ? req.episodes[0] : 1;
+        url = "https://torrentio.strem.fun/stream/series/" + tt + ":" +
+              std::to_string(s) + ":" + std::to_string(e) + ".json";
+    } else {
+        url = "https://torrentio.strem.fun/stream/movie/" + tt + ".json";
+    }
+    auto r = http::get(url, "application/json");
+    if (!r.ok()) return out;
+    try {
+        auto j = json::parse(r.body);
+        if (!j.contains("streams") || !j["streams"].is_array()) return out;
+        for (auto& it : j["streams"]) {
+            if (!it.is_object()) continue;
+            std::string hash = normalizeInfoHash(it.value("infoHash", ""));
+            if (hash.empty()) continue;
+            std::string title = it.value("title", "");
+            if (title.empty()) title = it.value("name", hash);
+            // collapse newlines from torrentio formatting
+            for (char& c : title) if (c == '\n' || c == '\r') c = ' ';
+            Release rel;
+            rel.title = title;
+            rel.magnet = makeMagnet(hash, title);
+            rel.indexer = "torrentio";
+            rel.seeders = parseTorrentioSeeders(title);
+            rel.size = parseTorrentioSize(title);
+            if (it.contains("behaviorHints") && it["behaviorHints"].is_object()) {
+                auto& bh = it["behaviorHints"];
+                if (bh.contains("videoSize")) {
+                    try { rel.size = bh.value("videoSize", rel.size); } catch (...) {}
+                }
+            }
+            out.push_back(std::move(rel));
+        }
+    } catch (...) {}
+    return out;
+}
+
+// AnimeTosho RSS - anime packs, no key.
+std::vector<Release> searchAnimeTosho(const std::string& query) {
+    std::vector<Release> out;
+    auto r = http::get("https://feed.animetosho.org/rss2?only_tor=1&q=" + util::urlEncode(query),
+                       "application/rss+xml,*/*");
+    if (!r.ok() || r.body.find("<item>") == std::string::npos) return out;
+    const std::string& b = r.body;
+    size_t pos = 0;
+    while ((pos = b.find("<item>", pos)) != std::string::npos) {
+        size_t end = b.find("</item>", pos);
+        if (end == std::string::npos) break;
+        std::string item = b.substr(pos + 6, end - pos - 6);
+        pos = end;
+        auto tag = [&](const char* name) -> std::string {
+            std::string o = std::string("<") + name;
+            size_t a = item.find(o);
+            if (a == std::string::npos) return {};
+            size_t gt = item.find('>', a);
+            if (gt == std::string::npos) return {};
+            std::string close = "</" + std::string(name) + ">";
+            size_t z = item.find(close, gt);
+            if (z == std::string::npos) return {};
+            return item.substr(gt + 1, z - gt - 1);
+        };
+        std::string title = xmlUnescape(tag("title"));
+        if (title.empty()) continue;
+        std::string hash;
+        // enclosure url or tosho:infoHash / guid
+        size_t enc = item.find("info_hash=");
+        if (enc != std::string::npos) {
+            hash = item.substr(enc + 10, 40);
+        }
+        if (hash.empty()) {
+            std::string guid = xmlUnescape(tag("guid"));
+            size_t a = guid.find("btih:");
+            if (a != std::string::npos) hash = guid.substr(a + 5, 40);
+        }
+        hash = normalizeInfoHash(hash);
+        if (hash.empty()) continue;
+        Release rel;
+        rel.title = title;
+        rel.magnet = makeMagnet(hash, title);
+        rel.indexer = "animetosho";
+        rel.seeders = 0;
+        rel.size = parseHumanSize(tag("tosho:size"));
+        if (!rel.size) rel.size = parseHumanSize(tag("contentLength"));
+        out.push_back(std::move(rel));
+    }
+    return out;
+}
+
 // Radarr/Prowlarr-style: IMDb id first, then original (EN) title + year, then localized.
 std::vector<Release> searchReleases(const MediaRequest& req) {
     auto& cfg = StackConfig::get();
@@ -388,36 +656,61 @@ std::vector<Release> searchReleases(const MediaRequest& req) {
     std::vector<Release> all;
     bool fromImdb = false;
 
-    // Query helper: TPB + YTS (movies) + Nyaa in parallel-ish (sequential is fine,
-    // http is no longer globally locked).
-    auto queryAll = [&](const std::string& q) {
-        mergeReleases(all, searchApibay(q));
-        if (req.mediaType != MediaType::TV) mergeReleases(all, searchYts(q));
-        mergeReleases(all, searchNyaa(q));
+    auto queryTextProviders = [&](const std::string& q) {
+        std::vector<std::future<std::vector<Release>>> futs;
+        futs.reserve(8);
+        if (cfg.providerApibay)
+            futs.push_back(std::async(std::launch::async, searchApibay, q));
+        if (cfg.providerYts && req.mediaType != MediaType::TV)
+            futs.push_back(std::async(std::launch::async, searchYts, q));
+        if (cfg.providerNyaa)
+            futs.push_back(std::async(std::launch::async, searchNyaa, q));
+        if (cfg.providerSolid)
+            futs.push_back(std::async(std::launch::async, searchSolid, q));
+        if (cfg.providerTorrentsCsv)
+            futs.push_back(std::async(std::launch::async, searchTorrentsCsv, q));
+        if (cfg.providerKnaben)
+            futs.push_back(std::async(std::launch::async, searchKnaben, q));
+        if (cfg.providerAnimeTosho)
+            futs.push_back(std::async(std::launch::async, searchAnimeTosho, q));
+        for (auto& f : futs) {
+            try { mergeReleases(all, f.get()); } catch (...) {}
+        }
     };
 
-    // 1) IMDb id - strongest signal (apibay indexes tt…)
+    // IMDb-only providers (Torrentio / EZTV) - strongest signal when available.
     if (!req.imdbId.empty()) {
-        auto hit = searchApibay(req.imdbId);
-        if (!hit.empty()) { mergeReleases(all, std::move(hit)); fromImdb = true; }
+        std::vector<std::future<std::vector<Release>>> futs;
+        if (cfg.providerApibay)
+            futs.push_back(std::async(std::launch::async, searchApibay, req.imdbId));
+        if (cfg.providerTorrentio)
+            futs.push_back(std::async(std::launch::async, [&] { return searchTorrentio(req); }));
+        if (cfg.providerEztv && req.mediaType == MediaType::TV)
+            futs.push_back(std::async(std::launch::async, searchEztv, req.imdbId));
+        for (auto& f : futs) {
+            try {
+                auto hit = f.get();
+                if (!hit.empty()) { mergeReleases(all, std::move(hit)); fromImdb = true; }
+            } catch (...) {}
+        }
     }
 
-    // 2) originalTitle + year (what Radarr sends to indexers)
+    // originalTitle + year (what Radarr sends to indexers)
     {
         std::string q = orig + (req.year.empty() ? "" : " " + req.year) + seasonSuffix;
         if (!orig.empty() && (all.empty() || all.size() < 5))
-            queryAll(q);
+            queryTextProviders(q);
     }
 
-    // 3) originalTitle alone - still nothing solid, cast a wider net
+    // originalTitle alone - still nothing solid, cast a wider net
     if (all.size() < 3 && !orig.empty())
-        queryAll(orig + seasonSuffix);
+        queryTextProviders(orig + seasonSuffix);
 
-    // 4) localized title fallback (Polish etc.)
+    // localized title fallback (Polish etc.)
     if (all.empty() && !req.title.empty() && req.title != orig) {
         std::string q = req.title + (req.year.empty() ? "" : " " + req.year) + seasonSuffix;
-        queryAll(q);
-        if (all.empty()) queryAll(req.title + seasonSuffix);
+        queryTextProviders(q);
+        if (all.empty()) queryTextProviders(req.title + seasonSuffix);
     }
 
     std::vector<Release> filtered;
@@ -1069,6 +1362,15 @@ void StackConfig::load() {
             imageP2p = j.value("imageP2p", imageP2p);
             imageFetchPreferP2p = j.value("imageFetchPreferP2p", imageFetchPreferP2p);
             imageP2pSentTotal = j.value("imageP2pSentTotal", imageP2pSentTotal);
+            providerApibay = j.value("providerApibay", providerApibay);
+            providerYts = j.value("providerYts", providerYts);
+            providerNyaa = j.value("providerNyaa", providerNyaa);
+            providerEztv = j.value("providerEztv", providerEztv);
+            providerSolid = j.value("providerSolid", providerSolid);
+            providerTorrentsCsv = j.value("providerTorrentsCsv", providerTorrentsCsv);
+            providerTorrentio = j.value("providerTorrentio", providerTorrentio);
+            providerKnaben = j.value("providerKnaben", providerKnaben);
+            providerAnimeTosho = j.value("providerAnimeTosho", providerAnimeTosho);
             if (uiTargetFps != 0 && uiTargetFps != 30 && uiTargetFps != 60 && uiTargetFps != 120)
                 uiTargetFps = 60;
             if (j.contains("moviesPathsExtra") && j["moviesPathsExtra"].is_array()) {
@@ -1120,7 +1422,16 @@ void StackConfig::save() const {
         {"showDebugHud", showDebugHud},
         {"imageP2p", imageP2p},
         {"imageFetchPreferP2p", imageFetchPreferP2p},
-        {"imageP2pSentTotal", imageP2pSentTotal}
+        {"imageP2pSentTotal", imageP2pSentTotal},
+        {"providerApibay", providerApibay},
+        {"providerYts", providerYts},
+        {"providerNyaa", providerNyaa},
+        {"providerEztv", providerEztv},
+        {"providerSolid", providerSolid},
+        {"providerTorrentsCsv", providerTorrentsCsv},
+        {"providerTorrentio", providerTorrentio},
+        {"providerKnaben", providerKnaben},
+        {"providerAnimeTosho", providerAnimeTosho}
     };
     util::writeFile(cfgPath(), j.dump(2));
 }
@@ -1305,6 +1616,7 @@ std::vector<ReleaseHit> searchReleasesInteractive(
         h.score = r.score;
         h.sizeBytes = r.size;
         h.quality = qualityLabelOf(r.title);
+        h.indexer = r.indexer;
         out.push_back(std::move(h));
     }
     return out;

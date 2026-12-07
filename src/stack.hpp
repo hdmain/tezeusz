@@ -5,7 +5,7 @@
 #include <vector>
 
 // All-in-one download stack inside this app (no Prowlarr / Radarr / qBittorrent / aria2 required).
-// Indexer: apibay · Engine: libtorrent · Library: local folders.
+// Indexers: selectable public sources (no API keys) · Engine: libtorrent · Library: local folders.
 namespace stack {
 
 enum class ReqStatus {
@@ -53,6 +53,17 @@ struct StackConfig {
     bool autoUpdate = true;      // background app update check/download
     int downloadCacheMaxGb = 40; // prune staging after import; 0 = keep forever
     std::string uiLanguage = "en";
+
+    // Public torrent indexers (no API keys / no login). User can toggle in Settings.
+    bool providerApibay = true;       // The Pirate Bay (apibay.org)
+    bool providerYts = true;          // YTS mirrors (movies)
+    bool providerNyaa = true;         // Nyaa.si (anime)
+    bool providerEztv = true;         // EZTV (TV / IMDb)
+    bool providerSolid = true;        // SolidTorrents
+    bool providerTorrentsCsv = true;  // torrents-csv.com dump
+    bool providerTorrentio = true;    // Torrentio Stremio addon (needs IMDb)
+    bool providerKnaben = true;       // Knaben meta-search
+    bool providerAnimeTosho = true;   // AnimeTosho RSS
 
     // Bazarr-like subtitles (OpenSubtitles.com)
     bool subsAuto = true;
@@ -115,6 +126,7 @@ struct ReleaseHit {
     std::string title;
     std::string magnet;
     std::string quality; // e.g. "1080p"
+    std::string indexer; // provider id shown in UI
     int seeders = 0;
     int score = 0;
     int64_t sizeBytes = 0;

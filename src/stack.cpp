@@ -683,8 +683,10 @@ std::vector<Release> searchReleases(const MediaRequest& req) {
         std::vector<std::future<std::vector<Release>>> futs;
         if (cfg.providerApibay)
             futs.push_back(std::async(std::launch::async, searchApibay, req.imdbId));
-        if (cfg.providerTorrentio)
-            futs.push_back(std::async(std::launch::async, [&] { return searchTorrentio(req); }));
+        if (cfg.providerTorrentio) {
+            MediaRequest tip = req; // by-value - do not capture req& into async
+            futs.push_back(std::async(std::launch::async, [tip] { return searchTorrentio(tip); }));
+        }
         if (cfg.providerEztv && req.mediaType == MediaType::TV)
             futs.push_back(std::async(std::launch::async, searchEztv, req.imdbId));
         for (auto& f : futs) {

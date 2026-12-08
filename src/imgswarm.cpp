@@ -25,6 +25,7 @@
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -41,15 +42,17 @@ namespace {
 
 std::mutex g_mu;
 std::condition_variable g_cv;
-std::unique_ptr<lt::session> g_ses;
+// shared_ptr so alert/offer threads can keep the session alive across wait_for_alert
+// even if shutdown() resets g_ses (avoids use-after-free crashes in libtorrent).
+std::shared_ptr<lt::session> g_ses;
 std::thread g_alertThread;
 std::thread g_rotateThread;
 std::atomic<bool> g_stop{true};
 std::unordered_map<std::string, lt::torrent_handle> g_seeds; // url -> handle
 std::deque<std::string> g_seedOrder;
 // Cap concurrent libtorrent seeds; catalog can be much larger and rotates through this window.
-constexpr int kMaxSeeds = 256;
-constexpr int kRotateBatch = 32;
+constexpr int kMaxSeeds = 64;
+constexpr int kRotateBatch = 16;
 constexpr auto kRotatePeriod = std::chrono::seconds(12);
 
 // DHT mutable items (infohash hex) keyed by ed25519 public key bytes.
@@ -217,13 +220,18 @@ void refreshUploadCountersLocked() {
 }
 
 void publishInfoHash(const std::string& url, lt::sha1_hash const& ih) {
-    if (!g_ses) return;
+    std::shared_ptr<lt::session> ses;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ses = g_ses;
+    }
+    if (!ses) return;
     auto keys = keypairForUrl(url);
     auto pk = std::get<0>(keys);
     auto sk = std::get<1>(keys);
     std::string hex = toHex(ih);
     try {
-        g_ses->dht_put_item(pk.bytes,
+        ses->dht_put_item(pk.bytes,
             [hex, pk, sk](lt::entry& item, std::array<char, 64>& sig,
                           std::int64_t& seq, std::string const& salt) {
                 item = hex;
@@ -280,23 +288,31 @@ bool ingestAlertsLocked(std::vector<lt::alert*> const& alerts) {
 
 void alertLoop() {
     while (!g_stop.load()) {
-        lt::session* ses = nullptr;
+        // Hold a shared_ptr across wait_for_alert so shutdown cannot destroy the
+        // session mid-wait (that UAF was crashing randomly in libtorrent threads).
+        std::shared_ptr<lt::session> ses;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            ses = g_ses.get();
+            ses = g_ses;
         }
         if (!ses) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
-        ses->wait_for_alert(std::chrono::milliseconds(200));
+        try {
+            ses->wait_for_alert(std::chrono::milliseconds(200));
+        } catch (...) {
+            continue;
+        }
         bool wokeWaiters = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            if (!g_ses) continue;
+            if (g_ses != ses) continue; // session replaced/shut down
             std::vector<lt::alert*> alerts;
-            g_ses->pop_alerts(&alerts);
-            wokeWaiters = ingestAlertsLocked(alerts);
+            try {
+                ses->pop_alerts(&alerts);
+                wokeWaiters = ingestAlertsLocked(alerts);
+            } catch (...) {}
         }
         if (wokeWaiters)
             g_cv.notify_all();
@@ -353,16 +369,17 @@ void init() {
         pack.set_bool(lt::settings_pack::enable_natpmp, true);
         pack.set_bool(lt::settings_pack::announce_to_all_trackers, true);
         pack.set_bool(lt::settings_pack::announce_to_all_tiers, true);
-        pack.set_int(lt::settings_pack::connections_limit, 400);
-        pack.set_int(lt::settings_pack::active_seeds, 220);
-        pack.set_int(lt::settings_pack::active_downloads, 8);
-        pack.set_int(lt::settings_pack::active_limit, 280);
+        // Keep imgswarm lighter - heavy DHT + hundreds of seeds was crash-prone on Windows.
+        pack.set_int(lt::settings_pack::connections_limit, 200);
+        pack.set_int(lt::settings_pack::active_seeds, 64);
+        pack.set_int(lt::settings_pack::active_downloads, 4);
+        pack.set_int(lt::settings_pack::active_limit, 80);
         pack.set_str(lt::settings_pack::dht_bootstrap_nodes,
                      "router.bittorrent.com:6881,router.utorrent.com:6881,"
                      "dht.transmissionbt.com:6881,dht.libtorrent.org:25401");
         // Ephemeral port - fixed 6889 can fail/conflict on multi-user machines.
         pack.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:0");
-        g_ses = std::make_unique<lt::session>(pack);
+        g_ses = std::make_shared<lt::session>(pack);
         g_alertThread = std::thread(alertLoop);
         if (!g_rotateThread.joinable())
             g_rotateThread = std::thread(rotateLoop);
@@ -377,24 +394,37 @@ void init() {
     }
 }
 
-void abortFetches() { g_stop = true; g_cv.notify_all(); }
+void abortFetches() {
+    g_stop = true;
+    g_cv.notify_all();
+}
 
 void shutdown() {
     g_stop = true;
     g_cv.notify_all();
+    std::shared_ptr<lt::session> dying;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        dying = std::move(g_ses);
+        g_ses.reset();
+    }
     if (g_rotateThread.joinable()) g_rotateThread.join();
     if (g_alertThread.joinable()) g_alertThread.join();
-    std::lock_guard<std::mutex> lk(g_mu);
-    refreshUploadCountersLocked();
-    try { stack::StackConfig::get().save(); } catch (...) {}
-    g_seeds.clear();
-    g_seedOrder.clear();
-    g_seedTrack.clear();
-    g_dhtInfoHashes.clear();
-    g_catalog.clear();
-    g_catalogIndex.clear();
-    g_rotatePos = 0;
-    g_ses.reset();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        // Session still alive via `dying` shared_ptr - safe to query handles.
+        if (dying)
+            refreshUploadCountersLocked();
+        try { stack::StackConfig::get().save(); } catch (...) {}
+        g_seeds.clear();
+        g_seedOrder.clear();
+        g_seedTrack.clear();
+        g_dhtInfoHashes.clear();
+        g_catalog.clear();
+        g_catalogIndex.clear();
+        g_rotatePos = 0;
+    }
+    dying.reset(); // destroy session after workers have stopped
 }
 
 void offer(const std::string& url, const std::string& filePath) {

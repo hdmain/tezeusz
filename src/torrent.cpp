@@ -1,15 +1,23 @@
 #include "torrent.hpp"
+#include "http.hpp"
 #include "i18n.hpp"
 
 #include <libtorrent/session.hpp>
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/torrent_status.hpp>
+#include <libtorrent/torrent_info.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/announce_entry.hpp>
+#include <libtorrent/extensions/ut_metadata.hpp>
+#include <libtorrent/extensions/ut_pex.hpp>
+#include <libtorrent/extensions/smart_ban.hpp>
+#include <libtorrent/version.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <cctype>
 #include <filesystem>
 #include <mutex>
 #include <vector>
@@ -25,8 +33,6 @@ namespace torrent {
 namespace {
 
 // Persistent session keeps the DHT routing table warm between downloads.
-// Creating a fresh session per magnet was the main reason magnets stalled on
-// "downloading_metadata" (cold DHT + few trackers).
 std::mutex g_mu;
 std::shared_ptr<lt::session> g_ses;
 
@@ -67,6 +73,79 @@ void ensureTrackersOnHandle(lt::torrent_handle& h) {
     } catch (...) {}
 }
 
+std::string toHexUpper(lt::sha1_hash const& h) {
+    // Local hex — aux::to_hex is not reliably exported from MinGW packages.
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.resize(lt::sha1_hash::size() * 2);
+    auto const* p = reinterpret_cast<unsigned char const*>(h.data());
+    for (int i = 0; i < lt::sha1_hash::size(); ++i) {
+        out[(size_t)i * 2] = kHex[p[i] >> 4];
+        out[(size_t)i * 2 + 1] = kHex[p[i] & 0xf];
+    }
+    return out;
+}
+
+std::string infoHashHex(lt::add_torrent_params const& atp) {
+    if (atp.info_hashes.has_v1())
+        return toHexUpper(atp.info_hashes.v1);
+    if (atp.ti && atp.ti->info_hashes().has_v1())
+        return toHexUpper(atp.ti->info_hashes().v1);
+    return {};
+}
+
+// Peers often connect without ever sending ut_metadata. Pull the .torrent from
+// public caches so we don't depend on those peers having the info dict.
+std::vector<char> fetchTorrentFromCaches(const std::string& hashUpper,
+                                         const std::atomic<bool>& cancel) {
+    if (hashUpper.size() != 40) return {};
+    const std::string urls[] = {
+        "https://itorrents.org/torrent/" + hashUpper + ".torrent",
+        "https://torrage.info/torrent.php?h=" + hashUpper,
+        "https://btcache.me/torrent/" + hashUpper,
+        "https://watercache.nanoha.org/cache/" + hashUpper,
+        "https://torrent.kinonavigator.ru/torrent/" + hashUpper + ".torrent",
+    };
+    for (auto const& url : urls) {
+        if (cancel.load()) return {};
+        std::string err;
+        auto bytes = http::getBinaryLong(url, &err, 12);
+        if (bytes.size() < 64) continue;
+        // Rough sanity: bencoded torrent starts with 'd'
+        if (bytes[0] != 'd') continue;
+        return std::vector<char>(bytes.begin(), bytes.end());
+    }
+    return {};
+}
+
+bool applyTorrentFile(lt::torrent_handle& h, std::vector<char> const& buf,
+                      lt::sha1_hash const& expectV1) {
+    try {
+        lt::error_code ec;
+        lt::torrent_info ti(buf, ec, lt::from_span);
+        if (ec) return false;
+        if (expectV1 != lt::sha1_hash{} && ti.info_hashes().has_v1() &&
+            ti.info_hashes().v1 != expectV1) {
+            return false;
+        }
+        auto section = ti.info_section();
+        if (section.empty()) return false;
+        return h.set_metadata(section);
+    } catch (...) {
+        return false;
+    }
+}
+
+// Drop a dead peer set that never delivered metadata and force a fresh hunt.
+void refreshMetaPeers(lt::torrent_handle& h) {
+    try {
+        h.clear_peers();
+        ensureTrackersOnHandle(h);
+        h.force_dht_announce();
+        h.force_reannounce();
+    } catch (...) {}
+}
+
 std::shared_ptr<lt::session> ensureSession() {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_ses) return g_ses;
@@ -96,13 +175,16 @@ std::shared_ptr<lt::session> ensureSession() {
     pack.set_int(lt::settings_pack::max_peerlist_size, 4000);
     pack.set_int(lt::settings_pack::max_paused_peerlist_size, 1000);
     pack.set_int(lt::settings_pack::unchoke_slots_limit, 100);
-    pack.set_int(lt::settings_pack::connection_speed, 80);
+    pack.set_int(lt::settings_pack::connection_speed, 100);
     pack.set_int(lt::settings_pack::active_downloads, 8);
     pack.set_int(lt::settings_pack::active_seeds, 5);
     pack.set_int(lt::settings_pack::active_checking, 2);
     pack.set_int(lt::settings_pack::active_limit, 20);
     pack.set_int(lt::settings_pack::active_dht_limit, 880);
     pack.set_int(lt::settings_pack::active_tracker_limit, 1600);
+    // Re-announce much sooner than the default ~15 min while hunting metadata.
+    pack.set_int(lt::settings_pack::dht_announce_interval, 60);
+    pack.set_int(lt::settings_pack::min_announce_interval, 30);
     pack.set_int(lt::settings_pack::request_timeout, 20);
     pack.set_int(lt::settings_pack::peer_timeout, 60);
     pack.set_int(lt::settings_pack::inactivity_timeout, 60);
@@ -121,6 +203,8 @@ std::shared_ptr<lt::session> ensureSession() {
     pack.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
     pack.set_int(lt::settings_pack::seed_time_limit, 1);
     pack.set_int(lt::settings_pack::share_ratio_limit, 1);
+    pack.set_str(lt::settings_pack::user_agent, "Tezeusz/1.0 libtorrent/" LIBTORRENT_VERSION);
+    pack.set_str(lt::settings_pack::peer_fingerprint, "-TE0001-");
     pack.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:0,[::]:0");
     pack.set_str(lt::settings_pack::dht_bootstrap_nodes,
                  "router.bittorrent.com:6881,router.utorrent.com:6881,"
@@ -128,6 +212,12 @@ std::shared_ptr<lt::session> ensureSession() {
                  "router.bitcomet.com:6881,dht.aelitis.com:6881");
 
     g_ses = std::make_shared<lt::session>(pack);
+    // Ensure metadata/PEX plugins are present (defaults, but be explicit).
+    try {
+        g_ses->add_extension(&lt::create_ut_metadata_plugin);
+        g_ses->add_extension(&lt::create_ut_pex_plugin);
+        g_ses->add_extension(&lt::create_smart_ban_plugin);
+    } catch (...) {}
     return g_ses;
 }
 
@@ -154,6 +244,23 @@ void shutdown() {
         g_ses.reset();
     }
     dying.reset();
+}
+
+void warmUp() {
+    // Spin up DHT early so the first magnet is not on a cold routing table.
+    auto ses = ensureSession();
+    if (!ses) return;
+    for (int i = 0; i < 30; ++i) {
+        std::vector<lt::alert*> alerts;
+        ses->pop_alerts(&alerts);
+        bool bootstrapped = false;
+        for (lt::alert* a : alerts) {
+            if (lt::alert_cast<lt::dht_bootstrap_alert>(a))
+                bootstrapped = true;
+        }
+        if (bootstrapped) break;
+        ses->wait_for_alert(std::chrono::milliseconds(100));
+    }
 }
 
 bool downloadMagnet(const std::string& magnet,
@@ -183,7 +290,6 @@ bool downloadMagnet(const std::string& magnet,
     }
     atp.save_path = outDir;
     appendPublicTrackers(atp);
-    // Existing pieces in outDir are checked automatically → resume after restart
     atp.flags &= ~lt::torrent_flags::sequential_download;
     atp.flags &= ~lt::torrent_flags::paused;
     atp.flags &= ~lt::torrent_flags::auto_managed;
@@ -193,10 +299,34 @@ bool downloadMagnet(const std::string& magnet,
     atp.max_connections = 200;
     atp.max_uploads = -1;
 
+    const std::string hashUpper = infoHashHex(atp);
+    lt::sha1_hash expectV1{};
+    if (atp.info_hashes.has_v1()) expectV1 = atp.info_hashes.v1;
+
+    // Kick off HTTP .torrent cache fetch immediately (peers alone often stall).
+    std::atomic<bool> cacheCancel{false};
+    std::mutex cacheMu;
+    std::vector<char> cacheBuf;
+    bool cacheReady = false;
+    bool cacheTriedApply = false;
+    std::thread cacheThread;
+    if (!hashUpper.empty()) {
+        cacheThread = std::thread([&]() {
+            auto buf = fetchTorrentFromCaches(hashUpper, cacheCancel);
+            if (!buf.empty()) {
+                std::lock_guard<std::mutex> lk(cacheMu);
+                cacheBuf = std::move(buf);
+                cacheReady = true;
+            }
+        });
+    }
+
     lt::torrent_handle h;
     try {
         h = ses->add_torrent(std::move(atp));
     } catch (std::exception& e) {
+        cacheCancel = true;
+        if (cacheThread.joinable()) cacheThread.join();
         if (err) *err = std::string("add_torrent: ") + e.what();
         return false;
     }
@@ -212,24 +342,32 @@ bool downloadMagnet(const std::string& magnet,
 
     const auto started = std::chrono::steady_clock::now();
     auto lastMetaNudge = started;
+    auto lastPeerPrune = started;
     bool finished = false;
     bool hadMetadata = false;
     std::string failMsg;
     int announceTick = 0;
-    const int metadataTimeoutSec = std::min(timeoutSec, 10 * 60); // 10 min max stuck on metadata
+    const int metadataTimeoutSec = std::min(timeoutSec, 10 * 60);
+
+    auto cleanupCache = [&]() {
+        cacheCancel = true;
+        if (cacheThread.joinable()) cacheThread.join();
+    };
 
     while (!finished) {
         StopAction stop = pollStop ? pollStop() : StopAction::Continue;
         if (stop == StopAction::CancelDelete) {
             try { ses->remove_torrent(h, lt::session::delete_files); } catch (...) {}
+            cleanupCache();
             if (err) *err = "Anulowane";
             return false;
         }
         if (stop == StopAction::PauseKeep) {
             try {
                 h.pause();
-                ses->remove_torrent(h); // keep incomplete files for next launch
+                ses->remove_torrent(h);
             } catch (...) {}
+            cleanupCache();
             if (err) *err = "Wstrzymane";
             return false;
         }
@@ -238,6 +376,7 @@ bool downloadMagnet(const std::string& magnet,
         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - started).count();
         if (elapsed > timeoutSec) {
             try { h.pause(); ses->remove_torrent(h); } catch (...) {}
+            cleanupCache();
             if (err) *err = "Timeout pobierania";
             return false;
         }
@@ -258,11 +397,30 @@ bool downloadMagnet(const std::string& magnet,
         lt::torrent_status st = h.status();
         if (st.has_metadata) hadMetadata = true;
 
-        // While waiting for metadata, poke DHT/trackers often - this is the usual stall point.
         const bool needMeta = !hadMetadata || st.state == lt::torrent_status::downloading_metadata;
-        if (needMeta) {
+
+        // Inject metadata from HTTP cache as soon as it arrives.
+        if (needMeta && !cacheTriedApply) {
+            std::vector<char> local;
+            {
+                std::lock_guard<std::mutex> lk(cacheMu);
+                if (cacheReady) {
+                    local = cacheBuf;
+                    cacheTriedApply = true;
+                }
+            }
+            if (!local.empty()) {
+                if (applyTorrentFile(h, local, expectV1)) {
+                    hadMetadata = true;
+                    st = h.status();
+                }
+            }
+        }
+
+        if (needMeta && !hadMetadata) {
             if (elapsed > metadataTimeoutSec && st.num_peers == 0 && st.list_peers == 0) {
                 try { h.pause(); ses->remove_torrent(h); } catch (...) {}
+                cleanupCache();
                 if (err) *err = "Timeout metadanych (brak peerów) - spróbuj innego wydania";
                 return false;
             }
@@ -276,6 +434,12 @@ bool downloadMagnet(const std::string& magnet,
                 } catch (...) {
                     try { h.force_reannounce(); h.force_dht_announce(); } catch (...) {}
                 }
+            }
+            auto sincePrune = std::chrono::duration_cast<std::chrono::seconds>(now - lastPeerPrune).count();
+            // Peers connected but no metadata for a while → wipe and rediscover.
+            if (sincePrune >= 45 && st.num_peers > 0 && st.progress < 0.01f) {
+                lastPeerPrune = now;
+                refreshMetaPeers(h);
             }
         } else if ((++announceTick % 20) == 0) {
             try {
@@ -320,9 +484,11 @@ bool downloadMagnet(const std::string& magnet,
             p.seeds = seeds;
             p.downloadRateKBs = st.download_payload_rate / 1024.0;
             p.state = stateName(st.state);
-            if (needMeta) {
+            if (needMeta && !hadMetadata) {
                 p.state = std::string("metadata");
-                if (connected == 0 && st.list_peers > 0)
+                if (cacheTriedApply)
+                    p.state += " (cache…)";
+                else if (connected == 0 && st.list_peers > 0)
                     p.state += " (swarm " + std::to_string(st.list_peers) + ")";
                 else if (connected == 0)
                     p.state += " (DHT…)";
@@ -337,6 +503,8 @@ bool downloadMagnet(const std::string& magnet,
         if (!finished)
             ses->wait_for_alert(std::chrono::milliseconds(250));
     }
+
+    cleanupCache();
 
     if (!failMsg.empty() && !finished) {
         try { h.pause(); ses->remove_torrent(h); } catch (...) {}

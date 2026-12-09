@@ -1457,6 +1457,10 @@ void init() {
     g_stop = false;
     syncAppStatuses();
     schedulePump();
+    // Warm DHT in the background so the first magnet is not on a cold table.
+    std::thread([]() {
+        try { torrent::warmUp(); } catch (...) {}
+    }).detach();
 }
 
 void shutdown() {

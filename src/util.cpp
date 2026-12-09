@@ -133,6 +133,42 @@ std::string numberK(double v) {
     return os.str();
 }
 
+std::string longPath(const std::string& path) {
+#ifdef _WIN32
+    if (path.empty()) return path;
+    if (path.rfind("\\\\?\\", 0) == 0) return path;
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(path, ec);
+    if (ec) abs = path;
+    std::wstring w = abs.wstring();
+    if (w.rfind(L"\\\\?\\", 0) == 0) {
+        char buf[4096];
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, buf, sizeof(buf), nullptr, nullptr);
+        return n > 0 ? std::string(buf) : path;
+    }
+    std::wstring out;
+    if (w.rfind(L"\\\\", 0) == 0)
+        out = L"\\\\?\\UNC\\" + w.substr(2);
+    else
+        out = L"\\\\?\\" + w;
+    char buf[4096];
+    int n = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), -1, buf, sizeof(buf), nullptr, nullptr);
+    return n > 0 ? std::string(buf) : path;
+#else
+    return path;
+#endif
+}
+
+std::string nativePath(const std::string& path) {
+#ifdef _WIN32
+    if (path.rfind("\\\\?\\UNC\\", 0) == 0)
+        return "\\\\" + path.substr(8);
+    if (path.rfind("\\\\?\\", 0) == 0)
+        return path.substr(4);
+#endif
+    return path;
+}
+
 std::string appDataPath(const std::string& file) {
 #ifdef _WIN32
     PWSTR dir = nullptr;

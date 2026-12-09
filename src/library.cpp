@@ -28,15 +28,20 @@ std::string biggestVideoIn(const fs::path& root) {
     std::string best;
     uintmax_t bestSz = 0;
     std::error_code ec;
-    if (!fs::exists(root, ec)) return {};
-    if (fs::is_regular_file(root, ec) && isVideoExt(root)) return root.string();
-    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+    fs::path walk(util::longPath(root.string()));
+    if (!fs::exists(walk, ec)) return {};
+    if (fs::is_regular_file(walk, ec) && isVideoExt(root))
+        return util::nativePath(walk.string());
+    for (auto it = fs::recursive_directory_iterator(walk, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) { ec.clear(); continue; }
         if (!it->is_regular_file(ec)) continue;
         if (!isVideoExt(it->path())) continue;
         auto sz = it->file_size(ec);
-        if (sz > bestSz) { bestSz = sz; best = it->path().string(); }
+        if (sz > bestSz) {
+            bestSz = sz;
+            best = util::nativePath(it->path().string());
+        }
     }
     return best;
 }

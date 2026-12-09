@@ -136,6 +136,26 @@ bool applyTorrentFile(lt::torrent_handle& h, std::vector<char> const& buf,
     }
 }
 
+// Scene releases nest multi-hundred-char folder+file names that exceed
+// Windows MAX_PATH. Flatten to jobDir/0000.mkv before pieces are written.
+void flattenTorrentPaths(lt::torrent_handle& h) {
+    try {
+        auto ti = h.torrent_file();
+        if (!ti) return;
+        auto const& files = ti->files();
+        for (lt::file_index_t idx : files.file_range()) {
+            std::string name(files.file_name(idx));
+            std::string ext;
+            auto dot = name.find_last_of('.');
+            if (dot != std::string::npos && name.size() - dot <= 8)
+                ext = name.substr(dot);
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%04d%s", static_cast<int>(idx), ext.c_str());
+            h.rename_file(idx, std::string(buf));
+        }
+    } catch (...) {}
+}
+
 // Drop a dead peer set that never delivered metadata and force a fresh hunt.
 void refreshMetaPeers(lt::torrent_handle& h) {
     try {
@@ -345,9 +365,19 @@ bool downloadMagnet(const std::string& magnet,
     auto lastPeerPrune = started;
     bool finished = false;
     bool hadMetadata = false;
+    bool flattened = false;
     std::string failMsg;
     int announceTick = 0;
     const int metadataTimeoutSec = std::min(timeoutSec, 10 * 60);
+
+    auto noteMetadata = [&]() {
+        if (hadMetadata) return;
+        hadMetadata = true;
+        if (!flattened) {
+            flattened = true;
+            flattenTorrentPaths(h);
+        }
+    };
 
     auto cleanupCache = [&]() {
         cacheCancel = true;
@@ -391,11 +421,11 @@ bool downloadMagnet(const std::string& magnet,
                 if (fa->handle == h) finished = true;
             }
             if (lt::alert_cast<lt::metadata_received_alert>(a))
-                hadMetadata = true;
+                noteMetadata();
         }
 
         lt::torrent_status st = h.status();
-        if (st.has_metadata) hadMetadata = true;
+        if (st.has_metadata) noteMetadata();
 
         const bool needMeta = !hadMetadata || st.state == lt::torrent_status::downloading_metadata;
 
@@ -411,7 +441,7 @@ bool downloadMagnet(const std::string& magnet,
             }
             if (!local.empty()) {
                 if (applyTorrentFile(h, local, expectV1)) {
-                    hadMetadata = true;
+                    noteMetadata();
                     st = h.status();
                 }
             }

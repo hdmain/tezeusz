@@ -785,22 +785,29 @@ void enrichFromTmdb(MediaRequest& req) {
 
 bool isVideoFile(const fs::path& p) {
     auto e = toLower(p.extension().string());
-    return e == ".mkv" || e == ".mp4" || e == ".avi" || e == ".m4v" || e == ".ts" || e == ".m2ts";
+    return e == ".mkv" || e == ".mp4" || e == ".avi" || e == ".m4v" || e == ".ts" || e == ".m2ts" ||
+           e == ".webm" || e == ".mov";
 }
 
 std::string findBiggestVideo(const fs::path& root) {
     std::string best;
     uintmax_t bestSz = 0;
     std::error_code ec;
-    if (!fs::exists(root, ec)) return {};
-    if (fs::is_regular_file(root, ec) && isVideoFile(root)) return root.string();
-    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+    // Deep torrent trees routinely exceed Windows MAX_PATH (260); walk via \\?\ .
+    fs::path walk(util::longPath(root.string()));
+    if (!fs::exists(walk, ec)) return {};
+    if (fs::is_regular_file(walk, ec) && isVideoFile(root))
+        return util::nativePath(walk.string());
+    for (auto it = fs::recursive_directory_iterator(walk, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) { ec.clear(); continue; }
         if (!it->is_regular_file(ec)) continue;
         if (!isVideoFile(it->path())) continue;
         auto sz = it->file_size(ec);
-        if (sz > bestSz) { bestSz = sz; best = it->path().string(); }
+        if (sz > bestSz) {
+            bestSz = sz;
+            best = util::nativePath(it->path().string());
+        }
     }
     return best;
 }
@@ -808,8 +815,9 @@ std::string findBiggestVideo(const fs::path& root) {
 uintmax_t folderBytes(const fs::path& root) {
     uintmax_t total = 0;
     std::error_code ec;
-    if (!fs::exists(root, ec)) return 0;
-    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+    fs::path walk(util::longPath(root.string()));
+    if (!fs::exists(walk, ec)) return 0;
+    for (auto it = fs::recursive_directory_iterator(walk, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) { ec.clear(); continue; }
         if (it->is_regular_file(ec)) total += it->file_size(ec);
@@ -883,11 +891,12 @@ bool episodePresentIn(const fs::path& root, int season, int episode) {
 std::string importToLibrary(const MediaRequest& req, const std::string& srcPath) {
     auto& cfg = StackConfig::get();
     std::error_code ec;
-    if (srcPath.empty() || !fs::exists(srcPath, ec)) return {};
+    fs::path srcRoot(util::longPath(srcPath));
+    if (srcPath.empty() || !fs::exists(srcRoot, ec)) return {};
     std::string video = findBiggestVideo(srcPath);
     if (video.empty()) return {};
 
-    fs::path src = video;
+    fs::path src(util::longPath(video));
     std::string folderName = sanitizeName(req.title);
     if (!req.year.empty()) folderName += " (" + req.year + ")";
 
@@ -898,15 +907,24 @@ std::string importToLibrary(const MediaRequest& req, const std::string& srcPath)
     } else {
         int season = req.seasons.empty() ? 1 : req.seasons[0];
         destDir = fs::path(cfg.tvPath) / folderName / seasonFolderName(season);
-        destFile = destDir / src.filename();
+        // Keep a short episode name — torrent scene names blow past MAX_PATH.
+        char epName[64];
+        int sn = season, ep = req.episodes.empty() ? 0 : req.episodes[0];
+        if (ep > 0)
+            std::snprintf(epName, sizeof(epName), "S%02dE%02d%s", sn, ep,
+                          src.extension().string().c_str());
+        else
+            std::snprintf(epName, sizeof(epName), "episode%s", src.extension().string().c_str());
+        destFile = destDir / epName;
     }
     fs::create_directories(destDir, ec);
-    if (fs::equivalent(src, destFile, ec)) return destFile.string();
+    fs::path destLong(util::longPath(destFile.string()));
+    if (fs::equivalent(src, destLong, ec)) return destFile.string();
     ec.clear();
-    fs::copy_file(src, destFile, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(src, destLong, fs::copy_options::overwrite_existing, ec);
     if (ec) {
         ec.clear();
-        fs::rename(src, destFile, ec);
+        fs::rename(src, destLong, ec);
         if (ec) return {};
     }
     return destFile.string();
@@ -1118,10 +1136,16 @@ void processOne(const std::string& id) {
     }
     syncAppStatuses();
 
-    // Already finished on disk (e.g. closed during import) - skip re-download
+    // Already finished on disk (e.g. closed during import / failed after write) - skip re-download
     {
         std::string existing = findBiggestVideo(jobDir);
-        if (!existing.empty() && snap.progress >= 0.95) {
+        uintmax_t existingSz = 0;
+        if (!existing.empty()) {
+            std::error_code vec;
+            existingSz = fs::file_size(util::longPath(existing), vec);
+        }
+        // Large file on disk wins even when progress was left < 0.95 after a false "no video" fail.
+        if (!existing.empty() && (snap.progress >= 0.95 || existingSz > 32ull * 1024 * 1024)) {
             // fall through to import below
         } else {
             std::string err;

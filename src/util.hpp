@@ -45,6 +45,11 @@ std::string appDataPath(const std::string& file);
 std::string readFile(const std::string& path);
 bool writeFile(const std::string& path, const std::string& data);
 
+// Windows MAX_PATH bypass: prefix with \\?\ (no-op elsewhere). Use for
+// filesystem ops on deep torrent trees; strip again before UI / players.
+std::string longPath(const std::string& path);
+std::string nativePath(const std::string& path);
+
 // Normalize text to UTF-8 (NapiProjekt / legacy SRT are often Windows-1250).
 // Returns true if the string was converted (or already valid UTF-8).
 bool isValidUtf8(const std::string& s);

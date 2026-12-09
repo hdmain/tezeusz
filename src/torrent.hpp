@@ -32,4 +32,7 @@ bool downloadMagnet(const std::string& magnet,
                     std::string* err,
                     int timeoutSec = 7200);
 
+// Tear down the shared download session (call on app quit).
+void shutdown();
+
 } // namespace torrent

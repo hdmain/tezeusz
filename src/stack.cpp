@@ -190,11 +190,22 @@ bool titleMatches(const std::string& release, const std::string& wantTitle) {
 }
 
 std::string makeMagnet(const std::string& infoHash, const std::string& name) {
+    static const char* trs[] = {
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://opentracker.io:6969/announce",
+        "http://tracker.openbittorrent.com:80/announce",
+    };
     std::string m = "magnet:?xt=urn:btih:" + infoHash + "&dn=" + util::urlEncode(name);
-    m += "&tr=" + util::urlEncode("udp://tracker.opentrackr.org:1337/announce");
-    m += "&tr=" + util::urlEncode("udp://open.stealth.si:80/announce");
-    m += "&tr=" + util::urlEncode("udp://tracker.openbittorrent.com:6969/announce");
-    m += "&tr=" + util::urlEncode("udp://exodus.desync.com:6969/announce");
+    for (auto* tr : trs)
+        m += "&tr=" + util::urlEncode(tr);
     return m;
 }
 

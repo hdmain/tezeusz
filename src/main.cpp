@@ -17,6 +17,7 @@
 #include "util.hpp"
 #include "ytplayer.hpp"
 #include "stack.hpp"
+#include "torrent.hpp"
 #include "core.hpp"
 #include "localdb.hpp"
 #include "platform.hpp"
@@ -532,6 +533,7 @@ int main() {
                     try {
                         setQuitStatus(i18n::tr("quit.torrents"));
                         stack::shutdown();
+                        try { torrent::shutdown(); } catch (...) {}
                         setQuitStatus(i18n::tr("quit.subs"));
                         try { subs::shutdown(); } catch (...) {}
                         try { lector::shutdown(); } catch (...) {}
